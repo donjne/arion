@@ -1,0 +1,8 @@
+target/
+Cargo.lock
+out/
+lib/
+foundry.lock
+cache/
+broadcast/
+.env

@@ -1,0 +1,43 @@
+[package]
+name = "client"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "client"
+path = "src/main.rs"
+
+[dependencies]
+actix-web = "4"
+actix-cors = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ethers = { version = "2.0", features = ["abigen", "ws"] }
+ethers-contract = "2.0"
+mongodb = "2.8"
+bson = { version = "2.9", features = ["chrono-0_4"] }
+thiserror = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.0", features = ["serde", "v4"] }
+hex = "0.4"
+async-trait = "0.1"
+futures = "0.3"
+dotenvy = "0.15"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", features = ["json"] }
+sha2 = "0.10"
+zcash_primitives = "0.15"
+zcash_client_backend = "0.12"
+zcash_address = "0.4"
+jsonrpc = "0.18"
+base64 = "0.22"
+
+[build-dependencies]
+ethers = { version = "2.0", features = ["abigen"] }
