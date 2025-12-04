@@ -59,59 +59,57 @@ impl EthereumClient {
         );
 
         let eth_value = U256::from(eth_amount_wei);
-        
-        // Slippage protection: expect at least 99.5% of input (0.5% slippage tolerance)
         let min_weth_out = (eth_value * U256::from(995)) / U256::from(1000);
 
         tracing::info!("Min WETH out with 0.5% slippage: {}", min_weth_out);
-        tracing::info!("About to call create_position on contract...");
 
-        // Build the transaction call
-        let call = self.vault.create_position(position_id, min_weth_out).value(eth_value);
+        // Get gas price for legacy transaction
+        let gas_price = self.provider
+            .get_gas_price()
+            .await
+            .map_err(|e| Error::Ethereum(format!("Failed to get gas price: {}", e)))?;
         
-        // Send transaction
-        tracing::info!("Sending transaction...");
-        let pending_tx = match call.send().await {
-            Ok(tx) => {
-                tracing::info!(" Transaction sent successfully, waiting for confirmation...");
-                tx
-            }
-            Err(e) => {
-                tracing::error!("SEND ERROR: {:?}", e);
-                return Err(Error::Ethereum(format!("Create position send failed: {}", e)));
-            }
-        };
+        // Create transaction request
+        let tx_request = self.vault
+            .create_position(position_id, min_weth_out)
+            .value(eth_value)
+            .gas_price(gas_price) 
+            .gas(500000u64); 
         
-        // Wait for transaction receipt
-        tracing::info!("Waiting for transaction confirmation...");
-        let tx = match pending_tx.await {
-            Ok(Some(receipt)) => {
-                tracing::info!(" Transaction mined! Tx: {:?}", receipt.transaction_hash);
-                receipt
-            }
-            Ok(None) => {
-                tracing::error!("No transaction receipt returned");
-                return Err(Error::Ethereum("No receipt".to_string()));
-            }
-            Err(e) => {
-                tracing::error!("RECEIPT ERROR: {:?}", e);
-                return Err(Error::Ethereum(format!("Transaction failed: {}", e)));
-            }
-        };
+        tracing::info!("Sending transaction with gas price: {}", gas_price);
 
-        tracing::info!("Position created! Tx: {:?}", tx.transaction_hash);
+        let pending_tx = tx_request
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::error!("Transaction failed: {:?}", e);
+                Error::Ethereum(format!("Create position failed: {}", e))
+            })?;
+        
+        tracing::info!("Transaction sent: {:?}, waiting for confirmation...", pending_tx.tx_hash());
+        
+        let receipt = pending_tx
+            .await
+            .map_err(|e| Error::Ethereum(format!("Transaction confirmation failed: {}", e)))?
+            .ok_or_else(|| Error::Ethereum("No receipt".to_string()))?;
 
-        // Parse PositionCreated event from logs
+        // Check status
+        if receipt.status != Some(1.into()) {
+            return Err(Error::Ethereum("Transaction reverted".to_string()));
+        }
+
+        tracing::info!("Position created! Tx: {:?}", receipt.transaction_hash);
+
+        // Parse event...
         let event_signature = ethers::utils::keccak256("PositionCreated(bytes32,uint256,uint256,uint256)");
         
-        let event_log = tx.logs.iter()
+        let event_log = receipt.logs.iter()
             .find(|log| !log.topics.is_empty() && log.topics[0].as_bytes() == event_signature)
             .ok_or_else(|| Error::Ethereum("PositionCreated event not found".to_string()))?;
 
-        // Decode event data
         let data = &event_log.data;
         if data.len() < 96 {
-            return Err(Error::Ethereum("Invalid event data length".to_string()));
+            return Err(Error::Ethereum(format!("Invalid event data length: {}", data.len())));
         }
         
         let weth_amount = U256::from_big_endian(&data[32..64]);
