@@ -49,7 +49,9 @@ async fn main() -> std::io::Result<()> {
 
     let swapkit_api_key = env::var("SWAPKIT_API_KEY").expect("SWAPKIT_API_KEY must be set");
     
-    let bind_address = env::var("BIND_ADDRESS").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
+    let port = env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let bind_address = format!("{}:{}", host, port);
 
     tracing::info!("Connecting to MongoDB...");
     let db = MongoDb::new(&mongo_uri, &mongo_db)
@@ -117,7 +119,18 @@ async fn main() -> std::io::Result<()> {
 
     // Start HTTP server
     HttpServer::new(move || {
-        let cors = Cors::permissive();
+        let cors = Cors::default()
+            .allowed_origin("https://arion.uno")
+            .allowed_origin("https://www.arion.uno")
+            .allowed_origin("http://localhost:3000")  
+            .allowed_origin("http://127.0.0.1:3000")  
+            .allowed_methods(vec!["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+            .allowed_headers(vec![
+                actix_web::http::header::AUTHORIZATION,
+                actix_web::http::header::ACCEPT,
+                actix_web::http::header::CONTENT_TYPE,
+            ])
+            .max_age(3600);
 
         App::new()
             .app_data(web::Data::new(app_state.clone()))
