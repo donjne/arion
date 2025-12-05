@@ -197,6 +197,24 @@ impl MongoDb {
         Ok(())
     }
 
+    pub async fn get_positions(&self) -> Result<Vec<Position>> {
+        let collection: mongodb::Collection<Position> = self.db.collection("positions");
+        
+        let mut cursor = collection
+            .find(None, None)
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+        
+        let mut positions = Vec::new();
+        
+        use futures::TryStreamExt;
+        while let Some(position) = cursor.try_next().await.map_err(|e| Error::Database(e.to_string()))? {
+            positions.push(position);
+        }
+        
+        Ok(positions)
+    }
+
     pub async fn get_intents(&self) -> Result<Vec<Intent>> {
         let collection: mongodb::Collection<Intent> = self.db.collection("intents");
         
@@ -212,5 +230,17 @@ impl MongoDb {
         }
         
         Ok(intents)
+    }
+
+    pub async fn get_position_by_intent_id(&self, intent_id: &str) -> Result<Position> {
+        use mongodb::bson::doc;
+        
+        let position = self.positions()
+            .find_one(doc! { "intent_id": intent_id }, None)
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?
+            .ok_or_else(|| Error::NotFound(format!("Position with intent_id {} not found", intent_id)))?;
+        
+        Ok(position)
     }
 }

@@ -126,45 +126,111 @@ impl EthereumClient {
         recipient: Address,
         min_eth_out: U256,
     ) -> Result<U256> {
+        use ethers::prelude::*;
+        
         tracing::info!(
-            "Closing position: {:?}, recipient: {:?}",
+            "Closing position: {:?}, recipient: {:?}, min ETH out: {}",
             hex::encode(position_id),
-            recipient
+            recipient,
+            min_eth_out
         );
 
-        let tx = self.vault
+        // Get the current gas price
+        let gas_price = self.provider
+            .get_gas_price()
+            .await
+            .map_err(|e| Error::Ethereum(format!("Failed to get gas price: {}", e)))?;
+        
+        tracing::info!("Current gas price: {} gwei", gas_price.as_u64() as f64 / 1e9);
+        
+        // Estimate gas (add 20% buffer)
+        let estimated_gas = self.vault
             .close_position(position_id, recipient, min_eth_out)
+            .estimate_gas()
+            .await
+            .map_err(|e| {
+                tracing::error!("Gas estimation failed: {:?}", e);
+                Error::Ethereum(format!("Gas estimation failed: {}", e))
+            })?;
+        
+        let gas_limit = estimated_gas * 120 / 100; // 20% buffer
+        
+        tracing::info!(
+            "Estimated gas: {}, using limit: {}",
+            estimated_gas,
+            gas_limit
+        );
+
+        // Build the transaction call and store it
+        let tx_request = self.vault
+            .close_position(position_id, recipient, min_eth_out)
+            .gas(gas_limit)
+            .gas_price(gas_price);
+        
+        // Send transaction
+        let pending_tx = tx_request
             .send()
             .await
-            .map_err(|e| Error::Ethereum(format!("Close position failed: {}", e)))?
+            .map_err(|e| {
+                tracing::error!("Transaction send failed: {:?}", e);
+                Error::Ethereum(format!("Close position send failed: {}", e))
+            })?;
+        
+        let tx_hash = pending_tx.tx_hash();
+        tracing::info!("Transaction sent: {:?}", tx_hash);
+        tracing::info!("Waiting for confirmation...");
+        
+        // Wait for confirmation
+        let receipt = pending_tx
+            .confirmations(1)
             .await
-            .map_err(|e| Error::Ethereum(format!("Transaction failed: {}", e)))?
-            .ok_or_else(|| Error::Ethereum("No receipt".to_string()))?;
+            .map_err(|e| {
+                tracing::error!("Transaction confirmation failed: {:?}", e);
+                Error::Ethereum(format!("Transaction confirmation failed: {}", e))
+            })?
+            .ok_or_else(|| {
+                tracing::error!("No receipt returned");
+                Error::Ethereum("No receipt".to_string())
+            })?;
 
-        tracing::info!("Position closed! Tx: {:?}", tx.transaction_hash);
+        // Check transaction status
+        if receipt.status != Some(1.into()) {
+            tracing::error!("Transaction reverted!");
+            tracing::error!("Gas used: {:?}", receipt.gas_used);
+            return Err(Error::Ethereum("Transaction reverted".to_string()));
+        }
+
+        tracing::info!("Position closed! Tx: {:?}", receipt.transaction_hash);
+        tracing::info!("Gas used: {:?}", receipt.gas_used);
+        tracing::info!("Block: {:?}", receipt.block_number);
 
         // Parse PositionClosed event
-        // Event signature: PositionClosed(bytes32 indexed positionId, uint256 wethWithdrawn, uint256 ethReturned)
         let event_signature = ethers::utils::keccak256("PositionClosed(bytes32,uint256,uint256)");
         
-        let event_log = tx.logs.iter()
+        let event_log = receipt.logs.iter()
             .find(|log| !log.topics.is_empty() && log.topics[0].as_bytes() == event_signature)
-            .ok_or_else(|| Error::Ethereum("PositionClosed event not found".to_string()))?;
+            .ok_or_else(|| {
+                tracing::error!("PositionClosed event not found in {} logs", receipt.logs.len());
+                for (i, log) in receipt.logs.iter().enumerate() {
+                    tracing::debug!("Log {}: address={:?}, topics={:?}", i, log.address, log.topics);
+                }
+                Error::Ethereum("PositionClosed event not found".to_string())
+            })?;
 
         // Decode event data
-        // Data contains: wethWithdrawn (32 bytes), ethReturned (32 bytes)
         let data = &event_log.data;
         if data.len() < 64 {
-            return Err(Error::Ethereum("Invalid event data length".to_string()));
+            return Err(Error::Ethereum(format!("Invalid event data length: {}", data.len())));
         }
         
+        let weth_withdrawn = U256::from_big_endian(&data[0..32]);
         let eth_returned = U256::from_big_endian(&data[32..64]);
 
-        tracing::info!("ETH returned: {}", eth_returned);
+        tracing::info!("WETH withdrawn: {}, ETH returned: {}", weth_withdrawn, eth_returned);
 
         Ok(eth_returned)
     }
-
+    
     pub async fn get_position(
         &self,
         position_id: [u8; 32],
@@ -186,7 +252,6 @@ impl EthereumClient {
         Ok(value)
     }
 
-    /// Send native ETH to an address
     pub async fn send_eth(
         &self,
         to_address: &str,
@@ -199,29 +264,41 @@ impl EthereumClient {
         
         tracing::info!("Sending {} wei ETH to {}", amount_wei, to_address);
 
+        // Build transaction request
         let tx = TransactionRequest::new()
             .to(to)
             .value(U256::from(amount_wei))
             .from(self.wallet.address())
             .chain_id(self.chain_id);
 
+        // Get nonce
         let nonce = self.provider
             .get_transaction_count(self.wallet.address(), None)
             .await
             .map_err(|e| Error::Ethereum(format!("Failed to get nonce: {}", e)))?;
 
+        // Get gas price
         let gas_price = self.provider
             .get_gas_price()
             .await
             .map_err(|e| Error::Ethereum(format!("Failed to get gas price: {}", e)))?;
 
-        let gas_limit = self.provider
+        tracing::info!("Current gas price: {} gwei", gas_price.as_u64() as f64 / 1e9);
+
+        // Estimate gas
+        let estimated_gas = self.provider
             .estimate_gas(&tx.clone().into(), None)
             .await
             .unwrap_or(U256::from(21000)); // Standard ETH transfer gas
 
+        let gas_limit = estimated_gas * 110 / 100; // 10% buffer for ETH transfers
+
+        tracing::info!("Estimated gas: {}, using limit: {}", estimated_gas, gas_limit);
+
+        // Build final transaction
         let tx = tx.nonce(nonce).gas_price(gas_price).gas(gas_limit);
 
+        // Sign and send
         let tx_typed: TypedTransaction = tx.into();
         let signature = self.wallet
             .sign_transaction(&tx_typed)
@@ -238,6 +315,28 @@ impl EthereumClient {
         let tx_hash = format!("{:?}", pending_tx.tx_hash());
         
         tracing::info!("ETH sent! Transaction hash: {}", tx_hash);
+        tracing::info!("Waiting for confirmation...");
+
+        // Wait for confirmation
+        let receipt = pending_tx
+            .confirmations(1)
+            .await
+            .map_err(|e| {
+                tracing::error!("Transaction confirmation failed: {:?}", e);
+                Error::Ethereum(format!("Transaction confirmation failed: {}", e))
+            })?
+            .ok_or_else(|| {
+                tracing::error!("No receipt returned");
+                Error::Ethereum("No receipt".to_string())
+            })?;
+
+        // Check transaction status
+        if receipt.status != Some(1.into()) {
+            tracing::error!("ETH transfer reverted!");
+            return Err(Error::Ethereum("Transaction reverted".to_string()));
+        }
+
+        tracing::info!("ETH transfer confirmed! Block: {:?}", receipt.block_number);
 
         Ok(tx_hash)
     }

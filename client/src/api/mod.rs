@@ -17,6 +17,7 @@ use ethers::types::U256;
 use tracing::info;
 use std::sync::Arc;
 use bson::DateTime as BsonDateTime;
+use serde_json::json;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -99,40 +100,128 @@ pub async fn create_intent(
 
 async fn get_intent_status(
     path: web::Path<String>,
-    data: web::Data<AppState>,
+    state: web::Data<AppState>,
 ) -> Result<HttpResponse> {
     let intent_id = path.into_inner();
-    let intent = data.db.get_intent(&intent_id).await?;
-
-    let response = if let Some(deposit_address) = &intent.near_deposit_address {
-        serde_json::json!({
-            "intent_id": intent.id,
-            "position_id": intent.position_id,
-            "status": format!("{:?}", intent.status),
-            "deposit_address": deposit_address,
-            "amount": intent.amount,
-            "instructions": format!(
-                "Send {} ZEC from your shielded wallet to: {}",
-                intent.amount,
-                deposit_address
-            ),
-            "next_steps": [
-                "1. Open your Zashi wallet",
-                "2. Send → To transparent address",
-                &format!("3. Amount: {} ZEC", intent.amount),
-                &format!("4. To: {}", deposit_address),
-                "5. Confirm transaction",
-                "6. NEAR will automatically swap to ETH and deposit to Aave"
-            ]
-        })
-    } else {
-        serde_json::json!({
-            "intent_id": intent.id,
-            "status": "generating_deposit_address",
-            "message": "Creating NEAR deposit address. Please wait..."
-        })
+    
+    let intent = state.db.get_intent(&intent_id).await?;
+    
+    let response = match intent.status {
+        IntentStatus::Pending => {
+            if let Some(deposit_address) = &intent.near_deposit_address {
+                json!({
+                    "intent_id": intent.id,
+                    "position_id": intent.position_id,
+                    "status": "Pending",
+                    "deposit_address": deposit_address,
+                    "amount": intent.amount,
+                    "instructions": format!("Send {} ZEC from your shielded wallet to: {}", intent.amount, deposit_address),
+                    "next_steps": [
+                        "1. Open your Zashi wallet",
+                        "2. Send → To transparent address",
+                        format!("3. Amount: {} ZEC", intent.amount),
+                        format!("4. To: {}", deposit_address),
+                        "5. Confirm transaction",
+                        "6. NEAR will automatically swap to ETH and deposit to Aave"
+                    ]
+                })
+            } else {
+                json!({
+                    "intent_id": intent.id,
+                    "position_id": intent.position_id,
+                    "status": "generating_deposit_address",
+                    "message": "Creating NEAR deposit address. Please wait..."
+                })
+            }
+        }
+        IntentStatus::SwappingToWeth => {
+            json!({
+                "intent_id": intent.id,
+                "position_id": intent.position_id,
+                "status": "SwappingToWeth",
+                "message": "NEAR is processing your ZEC → ETH swap...",
+                "deposit_address": intent.near_deposit_address
+            })
+        }
+        IntentStatus::DepositingToVault => {
+            json!({
+                "intent_id": intent.id,
+                "position_id": intent.position_id,
+                "status": "DepositingToVault",
+                "message": "Depositing ETH to Aave vault...",
+                "eth_received": intent.weth_received
+            })
+        }
+        IntentStatus::Active => {
+            // Get position details
+            match state.db.get_position_by_intent_id(&intent.id).await {
+                Ok(position) => {
+                    json!({
+                        "intent_id": intent.id,
+                        "position_id": position.id,
+                        "status": "Active",
+                        "message": "✅ Position is active and earning yield on Aave!",
+                        "amount_deposited": position.amount_deposited,
+                        "created_at": position.created_at,
+                        "view_position": format!("/api/position/{}", position.id),
+                        "withdraw": format!("POST /api/position/{}/withdraw", intent.id)
+                    })
+                }
+                Err(_) => {
+                    json!({
+                        "intent_id": intent.id,
+                        "position_id": intent.position_id,
+                        "status": "Active",
+                        "message": "✅ Position is active and earning yield on Aave!",
+                        "note": "Position details not found, but intent is active"
+                    })
+                }
+            }
+        }
+        IntentStatus::ZcashReceived => {
+            json!({
+                "intent_id": intent.id,
+                "position_id": intent.position_id,
+                "status": "ZcashReceived",
+                "message": "ZEC deposit detected, initiating swap..."
+            })
+        }
+        IntentStatus::Withdrawing => {
+            json!({
+                "intent_id": intent.id,
+                "position_id": intent.position_id,
+                "status": "Withdrawing",
+                "message": "Withdrawal in progress. ETH → ZEC swap via NEAR...",
+                "note": "You will receive ZEC to your transparent address soon"
+            })
+        }
+        IntentStatus::SwappingToZec => {
+            json!({
+                "intent_id": intent.id,
+                "position_id": intent.position_id,
+                "status": "SwappingToZec",
+                "message": "NEAR is processing your ETH → ZEC swap..."
+            })
+        }
+        IntentStatus::Completed => {
+            json!({
+                "intent_id": intent.id,
+                "position_id": intent.position_id,
+                "status": "Completed",
+                "message": "✅ Withdrawal complete! ZEC has been sent to your address.",
+                "note": "Check your transparent address, then shield your ZEC"
+            })
+        }
+        IntentStatus::Failed => {
+            json!({
+                "intent_id": intent.id,
+                "position_id": intent.position_id,
+                "status": "Failed",
+                "message": "❌ Intent failed. Please contact support or try again."
+            })
+        }
     };
-
+    
     Ok(HttpResponse::Ok().json(response))
 }
 
@@ -194,7 +283,14 @@ async fn withdraw_position(
 
     info!("Withdrawal requested for position: {}", position_id);
 
-    let position = state.db.get_position(&position_id).await?;
+    let position = match state.db.get_position(&position_id).await {
+        Ok(pos) => pos,
+        Err(_) => {
+            // If not found, try by intent ID
+            info!("Position not found by ID, trying by intent_id...");
+            state.db.get_position_by_intent_id(&position_id).await?
+        }
+    };
 
     if position.status != PositionStatus::Active {
         return Err(Error::InvalidInput("Position is not active".to_string()));
@@ -403,6 +499,11 @@ async fn near_get_status(
     Ok(HttpResponse::Ok().json(status))
 }
 
+async fn list_positions(state: web::Data<AppState>) -> Result<HttpResponse> {
+    let positions = state.db.get_positions().await?;
+    Ok(HttpResponse::Ok().json(positions))
+}
+
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/api")
@@ -417,6 +518,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             // Position management
             .route("/position/{id}", web::get().to(get_position))
             .route("/position/{id}/withdraw", web::post().to(withdraw_position))
+            .route("/positions", web::get().to(list_positions))
 
             // Zcash
             .route("/zcash/tx/{hash}", web::get().to(check_zcash_transaction))
@@ -425,6 +527,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/swapkit/quote", web::post().to(get_quote))
             .route("/swapkit/price", web::post().to(get_price))
             .route("/swapkit/track", web::post().to(track_swap))
+
 
             // NEAR 1Click endpoints 
             .route("/near/tokens", web::get().to(near_get_tokens))
